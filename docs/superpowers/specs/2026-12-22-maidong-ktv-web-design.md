@@ -50,6 +50,10 @@
 | D11 | 取址参数沿用上游 `resolution=720, h265=false`；源返回什么清晰度就播什么 | 与上游一致（实测返回 480p，见 §5） |
 | D12 | 音频转 AAC 192k；视频 `-c:v copy` 不重编码 | 浏览器只能解 AAC/MP3；重编码视频太吃 CPU |
 | D13 | v1 只支持同源局域网 HTTP；曲库同步/取址失败时在 UI 给出原因与重试按钮 | 便于排障，不静默失败 |
+| D14 | 曲库更新不阻塞使用：有旧库时 `library.ready` 始终为 true、搜索走旧库，更新完成原子替换；只有首次无库才 `ready=false`/503。`force:true` 表示版本相同也重下 | 430MB 下载/解压期间不能把可用服务停掉（builder check 澄清） |
+| D15 | 取址结果不做广告/白名单/demo 二次过滤（跟随当前上游，其已按需求移除）；由下载后的解密 + ffprobe/ffmpeg 校验兜底 | 上游 `AGENTS.md` 的过滤规则已过时；强加过滤可能误杀合法 URL（builder check 澄清） |
+| D16 | 取址设备身份固定：`sn="2d7bb4a7d7f8"`、`mac` 首启生成后持久化复用、`maxDeviceRetries: 0` 且覆盖 `regenerateDevice` 钉住身份 | 当前上游做法；源按「出口 IP + device」识别，换设备会被风控（builder check 澄清） |
+| D17 | v1 不发布预构建镜像、不接 CI；仓库自带 Dockerfile + compose（`build: .`）在用户 Docker 主机本地构建；Docker/ARM/iOS 验收作为手工交付步骤 | 本机无 Docker/无 iOS/无 ARM 环境，也不引入镜像仓库凭据（builder check 澄清） |
 
 ## 5. 已验证事实（2026-12-22 本机 spike）
 
@@ -91,7 +95,9 @@
 ### 6.1 曲库
 
 - 移植 `MuseDbSync.kt`：login（RSA PKCS1 + 固定 device_id `s00e04b021b2d`）→ 取 `muse-portal-connector` cookie → `sqlite/sync`（`music_file_type=214`，`last_sync_at=0`）→ 取 `files[0].url/md5/date` → 下载 `.gz.download`（UA `MaidongKTV/1.2`）→ md5 校验 → 流式 gunzip 到 `.download` → 原子替换 `muse.db` → 写 `db_version.txt`、`db_sync_at.txt`。失败清理临时文件并保留旧库。
-- 启动流程：无库 → 自动同步（进度经 WS 推送）；有库且未过 30 天 → 直接可用；过期 → 后台 `fetchVersion()` 比较，服务器更新才下载。手动 `POST /api/v1/library/sync` 绕过 TTL（仍只在版本变化时下载）。同一时刻只跑一个同步任务。
+- 启动流程：无库 → 自动同步（进度经 WS 推送）；有库且未过 30 天 → 直接可用；过期 → 后台 `fetchVersion()` 比较，服务器更新才下载。同一时刻只跑一个同步任务。
+- **可用性语义**：`library.ready=true` 表示当前存在可用的 `muse.db`（有旧库就一直是 true）。只有「首次无库且同步未完成」时 `ready=false`，此时搜索接口返回 503、UI 显示初始化进度。已有旧库时的更新（TTL 到期或手动）**不阻塞搜索**：UI 只显示非阻塞的「正在更新曲库…x%」指示，查询 worker 继续用旧库；下载/校验/解压完成后原子替换文件 → worker 关闭旧句柄、重开新库、清空搜索缓存；失败则保留旧库并记录错误信息。
+- **手动同步**：`POST /api/v1/library/sync` 绕过 TTL 检查服务器版本，有更新才下载；带 `{force:true}` 则无论版本是否相同都重新下载安装。TTL 起点（`db_sync_at.txt`）在安装成功或确认「已是最新」时刷新。
 - 查询：只读打开 `muse.db`，把上游 `MuseDatabase.kt` 的搜索 SQL 移植为 TS：
   - 歌曲搜索 `searchSongs` / `searchSongCount`（中文 LIKE、拼音 `name_cap/name_full GLOB` 前缀、`rec_score` 排序等）；
   - 歌手搜索 `searchSongsBySingerKeyword` / `searchSingers`（与上游 `/api/v1/songs?type=singer` 行为一致，返回歌曲列表）；
@@ -99,7 +105,7 @@
   - 字段：id、title、singer、language、category、filename（推 musicno）、accomp、hot_score 等。**musicno = filename 去扩展名，否则 id**（上游 `Song.getDownloadUrl()` 规则）。
 - 查询在专用 `worker_threads` 线程执行（better-sqlite3 同步 API；冷查询可达 1~15s，不能阻塞 HTTP/WS/流媒体事件循环）。
 - 搜索缓存：进程内 LRU（60s TTL，key=`type|q|page|pageSize`），曲库替换后清空；分页默认 20，最大 50。
-- 首次无库或同步中：状态接口返回 `library.ready=false`，搜索接口返回空/503 让 UI 显示进度；同步完成后 `library.ready=true`。
+- 状态接口的 `library` 字段：`{ready, syncing, progress, message, error}`；前端据此展示初始化遮罩（仅首次无库）或非阻塞更新提示。
 
 ### 6.2 取址（SongResolver）
 
@@ -108,11 +114,10 @@
   - `rsaEncryptPkcs1(pubB64, plaintext)`：`crypto.publicEncrypt`（PKCS1 padding）→ base64；
   - `httpGet(url, headersJson, timeoutMs)` / `httpPost(url, body, headersJson, timeoutMs)`：Node HTTP(S)，**只发上游一致的极简请求头**（`Accept: */*` 等，Node 自动带 Host；不发多余 UA），超时 8s，同步返回 `{"status","body"}` 字符串（上游 JS 用同步桥约定；实现可用子进程/Worker+Atomics 或把 httpGet/httpPost 改为返回 Promise 后微调 JS——计划阶段定，保持签名/参数语义不变）；
   - `reportSongResult(...)`：写服务端日志。
-- 配置覆盖：`CONFIG.VER='2.0'`、`CONFIG.VN='4.1.3.03281430'`（对齐上游 `KtvJsBridge.kt:266-267` 注入）。
-- 设备标识：`mac`/`sn` 为 12 位小写十六进制，首启随机生成存 `/data/device.json` 并复用（上游 JS 默认 16 位 `randomHex`，实测 12 位可用）。
-- 调用：`new KtvApi({ mac, sn, maxDeviceRetries: 3, debug: true })` → `getSongUrl(musicno, '720', false)`；失败由 JS 自己 demote 源/换设备重试。
-- **地址可信校验**（移植上游 `AdVideoFilter` + JS `isDemoUrl` 规则）：必须 http(s)；`.ts` 文件名（去查询串）必须等于 musicno；拒绝 `/ad_files/`、`my_ad_video`、`*.ac16.vip`、demo/wb66/纯 IP/r2.dev 等广告/试听特征；不可信地址不能拿去下载。
-- 取址结果不长期缓存（URL 带 `t` 过期时间）；同一首歌已有进行中的流任务时直接复用。
+- 配置覆盖：`CONFIG.VER='2.0'`、`CONFIG.VN='4.1.3.03281430'`（对齐上游 `KtvJsBridge.kt:265-267` 注入）。
+- **设备身份固定（对齐当前上游 `KtvJsBridge.kt:50-54, 263-275`）**：歌曲源按「出口 IP + device」识别，随机/变化的 device 会被风控判异常。`sn` 固定为 `"2d7bb4a7d7f8"`（与上游 `DEVICE_SN` 一致）；`mac` 为首启生成的 12 位小写十六进制，存入 `/data/device.json` 长期复用（容器内网卡 MAC 不稳定，不直接取网卡地址；spike 用 12 位十六进制已成功取址）。`new KtvApi({mac, sn, maxDeviceRetries: 0, debug: true})`，并像上游一样覆盖 `regenerateDevice` 把 mac/sn 钉回配置值（设备身份永不轮换）。
+- **不做二次地址过滤（对齐当前上游）**：上游已按需求移除广告/白名单/demo 校验（`KtvJsBridge.kt:302-305`、`SongUrlResolver.kt:205`、`SongOkDownloadManager.kt:78,187`；`AdVideoFilter.kt` 与 JS `isDemoUrl` 已删除，`AGENTS.md` 中相关条目为历史状态）。网页版直接采用 `getSongUrl` 返回的 URL（仅要求 `http(s)`），下载后由 解密 → ffprobe → ffmpeg 校验兜底：拿到的不是有效 TS/没有可播流 → 任务失败、清理缓存并给出错误，不落盘复用。
+- 调用 `getSongUrl(musicno, '720', false)`；JS 内部保留多源 `sourceOrder` 沉底、同 token 的 `do.php` 短退避重试一次；全部失败返回 null → 状态转 `error`，用户可重试。取址结果不长期缓存（URL 带 `t` 过期时间）；同一首歌已有进行中的流任务时直接复用。
 
 ### 6.3 流媒体管线（StreamPipeline）
 
@@ -233,11 +238,12 @@
   - build：`node:22-bookworm-slim`，`npm ci` → 构建前端（vite）与后端（tsc）。
   - runtime：`node:22-bookworm-slim` + `apt-get install -y ffmpeg`；仅生产依赖（better-sqlite3 用 glibc prebuilt）；复制 dist、前端静态资源、`ktv_api.js`；`EXPOSE 8080`；`VOLUME /data`；非 root `node`（uid 1000）；`HEALTHCHECK` 调 `/api/v1/health`；`CMD ["node","server/dist/index.js"]`。
   - 目标平台：`linux/amd64`、`linux/arm64`（`docker buildx build --platform linux/amd64,linux/arm64`）；构建步骤不依赖具体架构。
-- `docker-compose.yml`：
+- `docker-compose.yml`：`build: .`（本地构建，D17），镜像名 `maidong-ktv-web:latest`：
   ```yaml
   services:
     maidong-ktv:
-      image: maidong-ktv-web:latest   # 或 build: .
+      build: .
+      image: maidong-ktv-web:latest
       ports: ["8080:8080"]
       volumes: ["ktv-data:/data"]
       environment: ["TZ=Asia/Shanghai", "KTV_CACHE_MAX_GB=5"]
@@ -245,6 +251,7 @@
   volumes:
     ktv-data:
   ```
+  启动：`docker compose up -d --build`。多架构构建命令（`docker buildx build --platform linux/amd64,linux/arm64 -t <tag> .`）写进 README，v1 不发布预构建镜像。
 - 环境变量：`PORT`(8080)、`DATA_DIR`(/data)、`KTV_CACHE_MAX_GB`(5)、`TZ`(Asia/Shanghai)、`KTV_LIBRARY_SYNC_TTL_DAYS`(30)。
 - README：一键部署步骤、首次启动等曲库、访问地址与手机扫码、数据卷/备份、常见问题（取址失败/歌源风控、曲库同步失败、无法自动播放、缓存清理、换 IP）、许可声明。
 - 本机无 Docker：Dockerfile/compose 在有 Docker 的机器（用户 NAS/主机）验证；本机用 Node + ffmpeg 直接跑同一套代码做功能验证。
@@ -270,8 +277,7 @@ maidong-ktv-web/
 │  │  ├─ library/searchCache.ts
 │  │  ├─ songapi/ktv_api.js     # 上游原样拷贝
 │  │  ├─ songapi/bridge.ts      # android 桥 + 配置覆盖
-│  │  ├─ songapi/resolver.ts    # 取址服务（设备标识/校验/重试）
-│  │  ├─ songapi/adFilter.ts
+│  │  ├─ songapi/resolver.ts    # 取址服务（设备标识/调用）
 │  │  ├─ stream/decryptor.ts    # TsDecryptor 流式移植
 │  │  ├─ stream/probe.ts
 │  │  ├─ stream/ffmpegPlan.ts   # 音轨布局决策（纯函数）
@@ -295,22 +301,22 @@ maidong-ktv-web/
 
 - 单测（vitest）：
   - `decryptor`：合成加密 TS（构造 512 头 + 按三种签名/不同 keyIndex/interval 参数加密）→ 解密逐字节等于明文；明文 TS 透传；未知签名报错。
-  - `adFilter`：移植上游 `AdVideoFilterTest.java` 用例（两个真源 CDN 域、`*.ac16.vip`、`/ad_files/`、`my_ad_video`、musicno 不符、demo/纯 IP 等）。
   - `ffmpegPlan`：双音轨 → 原唱/伴唱；`accomp=1/2` 单轨 → pan 拆分方向正确；`accomp=0` → 单轨；单声道降级；非 H.264 报错。
   - `room/state`：点歌/置顶/删除/切歌/播完/重唱/暂停/seek/epoch 校验/409 场景/持久化恢复。
   - `library/queries`：用小型合成 muse 架构 SQLite fixture 验证搜索（中文/拼音/歌手/热门）、musicno 推导、分页。
-  - `resolver`：签名/参数拼接与上游一致；用真实公开源验证仅作手工集成测试。
+  - `library/sync`：无库时 ready=false；有旧库更新期间 ready 保持 true 且查询仍可用；成功后原子替换对新查询可见；失败保留旧库；`force:true` 与普通手动同步的差异（用本地 HTTP mock 代替真实 Muse 服务）。
+  - `resolver`：RSA 桥、`VER/VN` 覆盖、同步 HTTP 桥返回结构、固定设备身份（`sn` 固定、`mac` 持久化、`maxDeviceRetries: 0`、`regenerateDevice` 钉定）；真实源取址只做手工集成测试。
 - 手工/集成验收（本机真实源）：
   - 真实 musicno（如 7303235）→ 取址 → 下载 → 解密 → ffmpeg 出 HLS → ffprobe 校验（H.264 + 2 条 AAC）→ 浏览器打开 `/` 播放、切原伴唱、切歌、拖动、重唱；`/remote` 同步操作。
   - 首次启动真实拉取 Muse 曲库到 `/data/muse.db`，搜索中文/拼音/歌手、热门分页（记录冷/热耗时）。
   - 重启进程：队列/音量/原伴唱恢复；缓存命中秒开。
   - 浏览器：至少 Windows Chrome/Edge 与 iOS Safari（真机或模拟器）；Android Chrome 如条件允许。
-- Docker：在用户有 Docker 的机器验证 `docker compose up`、`/api/v1/health`、数据卷挂载、首启同步；若目标是 ARM 主机则验证 arm64 镜像。
+- Docker（手工交付）：在用户有 Docker 的机器验证 `docker compose up -d --build`、`/api/v1/health`、数据卷挂载、首启同步；若目标是 ARM 主机则验证 arm64 镜像。Docker/ARM 性能/iOS 真机 Safari 这三项本机无法完成，验收清单中标注为「交接手工步骤」并写清操作步骤与预期结果。
 - v1 完成定义：全新机器 `docker compose up -d` → 打开网页等曲库就绪 → 手机/电脑浏览器能搜歌、点歌、看 MV、切原伴唱、手机遥控大屏，全流程无报错；容器重启状态保留。
 
 ## 10. 风险与未决问题
 
-1. **歌源风控/试用窗口**：取址受出口 IP 与设备身份影响；失败时页面给出明确原因与重试；服务端日志定位。CDN URL 带过期时间，只缓存处理后的 HLS。
+1. **歌源风控/试用窗口**：取址受出口 IP 与设备身份影响；设备身份固定（§6.2），失败时页面给出明确原因与重试；服务端日志定位。CDN URL 带过期时间，只缓存处理后的 HLS。上游已移除广告地址过滤：若源返回广告/错号/无效流，由下载后的解密 + 探测 + ffmpeg 校验拦下并报错（不会把错误内容缓存成歌曲）。
 2. **Muse 曲库接口变更**；Node 自带根证书不存在上游老 Android 的 TLS 问题。
 3. **iOS 原生 HLS 音频轨切换限制**（§6.6 回退方案）——需真机验证。
 4. **清晰度**：请求 720 实测返回 480p（源只给 480p 或参数被忽略），不阻塞 v1。
@@ -324,18 +330,17 @@ maidong-ktv-web/
 ## 11. 上游参照清单（实现时对照）
 
 - `app/src/main/assets/mobile/ktv_api.js` — 取址协议（签名、多源、换设备、设备标识、host 配置）
-- `app/src/main/java/com/local/ktv/KtvJsBridge.kt` — 桥注入（VER/VN 覆盖、mac/sn、RSA、干净 HTTP 头）
-- `app/src/main/java/com/local/ktv/SongUrlResolver.kt` — 参数与 isDemoUrl 校验
+- `app/src/main/java/com/local/ktv/KtvJsBridge.kt` — 桥注入（VER/VN 覆盖、固定设备身份 `DEVICE_SN`/mac、`maxDeviceRetries: 0` + `regenerateDevice` 钉定、RSA、干净 HTTP 头）
+- `app/src/main/java/com/local/ktv/SongUrlResolver.kt` — 参数与原生兜底（广告过滤已移除）
 - `app/src/main/java/com/local/ktv/SongApiClient.kt` — 取址入口与 DB 兜底语义
 - `app/src/main/java/com/local/ktv/TsDecryptor.kt` — 解密算法
-- `app/src/main/java/com/local/ktv/SongOkDownloadManager.kt` — 下载/解密/校验顺序
-- `app/src/main/java/com/local/ktv/AdVideoFilter.kt`（若存在）与 `app/src/test/java/com/local/ktv/AdVideoFilterTest.java` — 广告地址过滤
+- `app/src/main/java/com/local/ktv/SongOkDownloadManager.kt` — 下载/解密/校验顺序（广告清理已移除）
 - `app/src/main/java/com/local/ktv/MuseDbSync.kt` — 曲库同步
 - `app/src/main/java/com/local/ktv/MuseDatabase.kt` — 查询 SQL 与字段映射
 - `app/src/main/java/com/local/ktv/MainActivity.kt` — `remote*` 接口（约 3748–4316 行）、`advancePlayback`、`applyPlaybackMode`/`applyChannelByAccomp`（约 6035–6329 行）、`remoteStateJson`（4090 行）
 - `app/src/main/java/com/local/ktv/player/KtvVideoView.kt` — 音轨约定（第一音轨原唱、第二伴唱）、画面比例
 - `app/src/main/assets/mobile/{index.html,app.css,app.js}` — 遥控端蓝本
-- `AGENTS.md` — 上游数据语义与踩坑记录（只作参照，不适用于新仓流程）
+- `AGENTS.md` — 上游数据语义与踩坑记录（只作参照，不适用于新仓流程；其中广告过滤相关条目已被上游后续改动废止）
 
 ## 12. 许可
 
