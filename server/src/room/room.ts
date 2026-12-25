@@ -7,6 +7,8 @@ export interface RoomOptions {
   store: RoomStore;
   getLibraryState: () => LibraryState;
   prepare: (song: Song) => Promise<{ url: string; hasAccompany: boolean }>;
+  /** Stops any in-flight stream preparation (wired to pipeline.cancel in index.ts). */
+  cancelPrepare?: () => void;
   log?: (message: string) => void;
 }
 
@@ -141,6 +143,11 @@ export class Room {
     this.hasAccompany = false;
     this.positionSec = 0;
     this.durationSec = 0;
+    try {
+      this.opts.cancelPrepare?.();
+    } catch {
+      /* ignore cancellation errors */
+    }
 
     let pending: Promise<{ url: string; hasAccompany: boolean }>;
     try {
@@ -218,6 +225,11 @@ export class Room {
       this.durationSec = 0;
       this.streamUrl = null;
       this.hasAccompany = false;
+      try {
+        this.opts.cancelPrepare?.();
+      } catch {
+        /* ignore cancellation errors */
+      }
       this.persist();
       return;
     }

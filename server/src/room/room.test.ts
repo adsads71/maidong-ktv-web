@@ -239,6 +239,37 @@ describe('Room', () => {
     });
   });
 
+  it('calls cancelPrepare before each prepare and when the queue drains to idle (Critical #3)', async () => {
+    const cancelPrepare = vi.fn();
+    const store = { load: () => null, save: vi.fn() };
+    const prepares: Array<{ song: Song; d: ReturnType<typeof deferred<{ url: string; hasAccompany: boolean }>> }> = [];
+    const room = new Room({
+      store,
+      getLibraryState: lib,
+      cancelPrepare,
+      prepare: (s) => {
+        const d = deferred<{ url: string; hasAccompany: boolean }>();
+        prepares.push({ song: s, d });
+        return d.promise;
+      },
+    });
+
+    room.addSong(song('a'));
+    expect(cancelPrepare).toHaveBeenCalledTimes(1);
+    prepares[0]!.d.resolve({ url: '/hls/a/master.m3u8', hasAccompany: true });
+    await vi.waitFor(() => expect(room.snapshot().phase).toBe('ready'));
+
+    room.addSong(song('b'));
+    room.action('next');
+    expect(cancelPrepare).toHaveBeenCalledTimes(2);
+    prepares[1]!.d.resolve({ url: '/hls/b/master.m3u8', hasAccompany: true });
+    await vi.waitFor(() => expect(room.snapshot().phase).toBe('ready'));
+
+    room.action('next');
+    expect(cancelPrepare).toHaveBeenCalledTimes(3);
+    expect(room.snapshot().phase).toBe('idle');
+  });
+
   it('notifies subscribers on state changes', async () => {
     const { room, prepares } = setup();
     const seen: string[] = [];

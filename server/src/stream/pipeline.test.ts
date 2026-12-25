@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -44,6 +44,18 @@ describeIfFfmpeg('StreamPipeline (real ffmpeg integration)', () => {
       } else if (req.url === '/bad1') {
         res.writeHead(200, { 'Content-Type': 'video/MP2T' });
         res.end();
+      } else if (req.url === '/slow') {
+        res.writeHead(200, { 'Content-Type': 'video/MP2T' });
+        res.write(encrypted.subarray(0, 100));
+      } else if (req.url === '/trunc') {
+        // Chunked 200 without Content-Length, cut in the middle of a TS packet after decryption.
+        let cut = Math.floor(encrypted.length * 0.6);
+        if ((cut - 512) % 188 === 0) cut -= 1;
+        res.writeHead(200, { 'Content-Type': 'video/MP2T' });
+        res.end(encrypted.subarray(0, cut));
+      } else if (req.url === '/partial') {
+        res.writeHead(206, { 'Content-Type': 'video/MP2T', 'Content-Range': `bytes 0-${encrypted.length - 1}/${encrypted.length}` });
+        res.end(encrypted);
       } else {
         res.writeHead(404);
         res.end('nope');
@@ -107,4 +119,38 @@ describeIfFfmpeg('StreamPipeline (real ffmpeg integration)', () => {
     expect(fs.existsSync(pipeline.cache.dirFor('bad2'))).toBe(false);
     await pipeline.shutdown();
   }, 30000);
+
+  it('rejects non-200 2xx responses such as 206 Partial Content (Critical #2)', async () => {
+    const { pipeline } = makePipeline();
+    await expect(pipeline.prepare({ musicno: 'partial', accomp: 0 })).rejects.toThrow(/206/);
+    expect(fs.existsSync(pipeline.cache.dirFor('partial'))).toBe(false);
+    expect(pipeline.cache.hasDone('partial')).toBe(false);
+    await pipeline.shutdown();
+  }, 30000);
+
+  it('rejects a truncated chunked stream and never caches it as done (Critical #2)', async () => {
+    const { pipeline } = makePipeline();
+    await expect(pipeline.prepare({ musicno: 'trunc', accomp: 0 })).rejects.toThrow(/TS|截断|不完整/i);
+    expect(fs.existsSync(pipeline.cache.dirFor('trunc'))).toBe(false);
+    expect(pipeline.cache.hasDone('trunc')).toBe(false);
+    await pipeline.waitForBackground();
+    await pipeline.shutdown();
+  }, 30000);
+
+  it('cancels an in-flight job when the next requested song is already cached (Critical #3)', async () => {
+    const { pipeline } = makePipeline();
+    await pipeline.prepare({ musicno: '123', accomp: 0 });
+    await pipeline.waitForBackground();
+
+    const slow = pipeline.prepare({ musicno: 'slow', accomp: 0 });
+    slow.catch(() => {});
+    await vi.waitFor(() => expect(fs.existsSync(pipeline.cache.dirFor('slow'))).toBe(true));
+
+    const cached = await pipeline.prepare({ musicno: '123', accomp: 0 });
+    expect(cached.cached).toBe(true);
+    await expect(slow).rejects.toThrow(/cancel/i);
+    expect(fs.existsSync(pipeline.cache.dirFor('slow'))).toBe(false);
+    await pipeline.waitForBackground();
+    await pipeline.shutdown();
+  }, 60000);
 });

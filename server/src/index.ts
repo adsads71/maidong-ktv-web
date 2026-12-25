@@ -47,6 +47,7 @@ async function main(): Promise<void> {
       const prepared = await pipeline.prepare({ musicno: song.musicno, accomp: song.accomp });
       return { url: prepared.url, hasAccompany: prepared.hasAccompany };
     },
+    cancelPrepare: () => pipeline.cancel(),
     log,
   });
 

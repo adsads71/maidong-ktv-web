@@ -6,6 +6,7 @@ import { StreamCache } from './cache.js';
 import { TsStreamDecryptor, detectEncryption } from './decryptor.js';
 import { HLS_FILES, buildFfmpegArgs, planFfmpeg } from './ffmpegPlan.js';
 import { probeTsFile } from './probe.js';
+import { TsPacketChecker } from './tsIntegrity.js';
 
 const HEADER_BYTES = 512;
 const DEFAULT_PROBE_BYTES = 2 * 1024 * 1024;
@@ -143,15 +144,45 @@ export function createStreamPipeline(opts: StreamPipelineOptions): StreamPipelin
       log(`resolved musicno=${musicno}`);
 
       const res = await fetchImpl(url, { headers: { Accept: '*/*' }, signal: job.abort.signal });
-      if (!res.ok || !res.body) throw new Error(`歌曲下载失败 HTTP ${res.status}`);
+      if (res.status !== 200) throw new Error(`歌曲下载失败 HTTP ${res.status}`);
+      if (!res.body) throw new Error('歌曲下载失败：响应为空');
+      const rawLength = res.headers.get('content-length');
+      const expectedLength =
+        rawLength != null && rawLength.trim() !== '' && Number.isFinite(Number(rawLength)) && Number(rawLength) >= 0
+          ? Number(rawLength)
+          : -1;
+      let receivedBytes = 0;
       const reader = res.body.getReader();
+      const readChunk = async (): Promise<{ done: boolean; value?: Uint8Array }> => {
+        const { done, value } = await reader.read();
+        if (!done && value && value.byteLength) receivedBytes += value.byteLength;
+        return { done, value };
+      };
+      const checker = new TsPacketChecker();
+      let integrityFinalized = false;
+      let verified = false;
+      const emitDecrypted = (buf: Buffer): Buffer => {
+        if (buf.length) checker.push(buf);
+        return buf;
+      };
+      const verifyComplete = (): void => {
+        if (verified) return;
+        verified = true;
+        if (!integrityFinalized) {
+          integrityFinalized = true;
+          checker.end();
+        }
+        if (expectedLength >= 0 && receivedBytes !== expectedLength) {
+          throw new Error('歌曲流被截断（Content-Length 不匹配）');
+        }
+      };
 
       // 1) Read the first 512 bytes to detect encryption.
       const headerChunks: Buffer[] = [];
       let headerLen = 0;
       let streamDone = false;
       while (headerLen < HEADER_BYTES) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readChunk();
         if (done) {
           streamDone = true;
           break;
@@ -175,16 +206,19 @@ export function createStreamPipeline(opts: StreamPipelineOptions): StreamPipelin
         probeChunks.push(buf);
         probeLen += buf.length;
       };
-      collect(decryptor.push(combined.subarray(HEADER_BYTES)));
+      collect(emitDecrypted(decryptor.push(combined.subarray(HEADER_BYTES))));
       while (probeLen < probeBytes && !streamDone) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readChunk();
         if (done) {
           streamDone = true;
           break;
         }
-        if (value && value.byteLength) collect(decryptor.push(Buffer.from(value)));
+        if (value && value.byteLength) collect(emitDecrypted(decryptor.push(Buffer.from(value))));
       }
-      if (streamDone) collect(decryptor.end());
+      if (streamDone) {
+        collect(emitDecrypted(decryptor.end()));
+        verifyComplete();
+      }
       const probeBuffer = Buffer.concat(probeChunks);
       if (!probeBuffer.length) throw new Error('解密后的歌曲流为空');
 
@@ -246,14 +280,17 @@ export function createStreamPipeline(opts: StreamPipelineOptions): StreamPipelin
         try {
           await writeStdin(probeBuffer);
           while (!streamDone) {
-            const { done, value } = await reader.read();
+            const { done, value } = await readChunk();
             if (done) {
               streamDone = true;
               break;
             }
-            if (value && value.byteLength) await writeStdin(decryptor.push(Buffer.from(value)));
+            if (value && value.byteLength) await writeStdin(emitDecrypted(decryptor.push(Buffer.from(value))));
           }
-          await writeStdin(decryptor.end());
+          if (!integrityFinalized) {
+            await writeStdin(emitDecrypted(decryptor.end()));
+          }
+          verifyComplete();
           stdin.end();
         } catch (error) {
           try {
@@ -346,6 +383,8 @@ export function createStreamPipeline(opts: StreamPipelineOptions): StreamPipelin
     if (currentJob && currentJob.musicno === musicno && !currentJob.cancelled) {
       return currentJob.promise;
     }
+    // Any other in-flight job must stop now, even when this request is served from cache.
+    cancel();
     const meta = readMeta(musicno);
     if (cache.hasDone(musicno) && meta) {
       cache.touch(musicno);
@@ -356,7 +395,6 @@ export function createStreamPipeline(opts: StreamPipelineOptions): StreamPipelin
       });
     }
 
-    cancel();
     fs.mkdirSync(tmpDir, { recursive: true });
     fs.mkdirSync(path.dirname(cache.dirFor(musicno)), { recursive: true });
     cache.cleanupIncomplete();
