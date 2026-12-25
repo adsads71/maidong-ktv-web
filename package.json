@@ -1,0 +1,16 @@
+{
+  "name": "maidong-ktv-web",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build -w server && npm run build -w web",
+    "test": "npm run test -w server",
+    "start": "node server/dist/index.js"
+  }
+}
