@@ -1,6 +1,9 @@
 services:
   maidong-ktv:
-    build: .
+    build:
+      context: .
+      args:
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
     image: maidong-ktv-web:latest
     ports:
       - "8080:8080"

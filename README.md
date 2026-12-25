@@ -39,6 +39,19 @@ docker buildx build --platform linux/amd64,linux/arm64 -t maidong-ktv-web:latest
 
 （在目标机器上直接执行 `docker compose up -d --build` 即可只构建本机架构；ARM 主机上会自动得到 arm64 镜像。）
 
+### 国内网络 / 构建加速（可选）
+
+- 拉取基础镜像慢或超时：给 Docker 配置镜像加速（`/etc/docker/daemon.json` 的 `registry-mirrors`，例如 `https://docker.m.daocloud.io`、`https://docker.1ms.run`），然后 `systemctl restart docker`。
+- 容器内 `apt-get` 下载 ffmpeg 很慢：构建时指定 Debian 镜像源：
+
+  ```bash
+  APT_MIRROR=mirrors.ustc.edu.cn docker compose build
+  # 或
+  docker compose build --build-arg APT_MIRROR=mirrors.aliyun.com
+  ```
+
+- npm 安装慢：构建环境里设置 `npm_config_registry=https://registry.npmmirror.com`。
+
 ### 不用 Docker 直接运行
 
 需要 Node.js ≥ 22 和 `ffmpeg`/`ffprobe`（在 PATH 中）。
@@ -122,6 +135,7 @@ Dockerfile / docker-compose.yml
 - **缓存占满磁盘**：调小 `KTV_CACHE_MAX_GB`（如 `2`）；超限会自动按最近使用淘汰已完成的歌曲缓存。
 - **清晰度**：取址沿用上游参数（`resolution=720`，H.265 关闭）；实测源站对部分歌曲返回 480p，源站给什么清晰度就播什么。仅支持 H.264 视频 + 可转 AAC 的音频；遇到非 H.264 源会明确报错。
 - **网页端支持范围**：现代 Chrome/Edge/Firefox/Android 浏览器（hls.js）与 Safari（原生 HLS，含 iOS）。iOS 原生 HLS 不支持就地切轨时，前端会带着新音轨重载并恢复到当前播放位置。v1 不包含麦克风/评分/均衡器/公放随机/多房间/账号与公网部署。
+- **Docker 构建或运行时容器内 Node 报 `spawn sh EACCES`（少数 Proxmox VE / AppArmor 主机）**：某些 PVE 主机的 AppArmor 默认配置（`docker-default`）会拒绝容器内 Node 创建 unix socket，导致 Node 无法 `spawn` 子进程（`npm ci` 和 ffmpeg 启动都会失败）。可给 compose 服务加 `security_opt: ["apparmor=unconfined"]` 临时绕过，或修复宿主机的 AppArmor / docker-default 配置；普通 Docker 主机不需要此设置。
 
 ## 验证记录与交接验收
 
@@ -133,12 +147,18 @@ Dockerfile / docker-compose.yml
 - 真实曲库点歌：`POST /api/v1/queue` 成功；当日该出口对歌源取址返回 `token-fail`（页面显示「无法取到歌曲地址」），房间正确进入 `error` 态并可重试/切歌。2026-12-22 开发机实测歌源可取址，并验证了 THUNDERCRYP3 解密与「H.264 + 双 MP2 → 双 AAC HLS」管线（加密合成 TS + 真实 ffmpeg 集成测试）。
 - 前端 `dist` 由服务端正常托管（`/`、`/remote`、静态资源均 200）。
 
-以下需要在你手头的设备上验收（开发机缺环境）：
+2026-12-25 另在一台 PVE 9.1.1 主机（Debian 13，x86_64，Docker 26.1.5 / Compose 2.26.1）上完成容器部署验证：
 
-1. Docker：在 NAS/小主机（amd64 或 arm64）执行 `docker compose up -d --build`，确认 `/api/v1/health` 正常、首次曲库同步完成、浏览器可打开播放端与手机扫码点歌、重建容器后数据仍在。
-2. 多架构镜像：如需分发，执行 `docker buildx build --platform linux/amd64,linux/arm64 -t maidong-ktv-web:latest .`。
-3. 浏览器实测（Windows Chrome/Edge、Android Chrome、iOS Safari）：点歌 → 播放 → 切原唱/伴唱（iOS 验证原生 HLS 重载回退）→ 暂停/继续/重唱/切歌/拖动/音量/全屏；`/` 与 `/remote` 双端同步；自动续歌。前提是当时歌源取址可用。
-4. ARM 性能：在目标小主机/NAS 上播放一首歌，记录点歌到出声的耗时与 `docker stats` 的 CPU 占用。
+- 容器启动后约 12 秒完成真实 Muse 曲库同步（`/data/muse.db` 约 1.04GB）；首页 `/`、`/remote`、`/api/v1/health`、`/api/v1/state` 均正常。
+- 真实中文搜索（`月亮`）、歌手搜索（`周杰伦`）、热门排行返回真实曲目；点歌后 **1~2 秒**完成取址 → 下载 → THUNDERCRYP3 解密 → HLS（视频 + 原唱/伴唱双 AAC 音轨）；`master.m3u8`、`video.m3u8`、两条音频列表与 `.ts` 分片（约 1MB/段，TS 同步字节校验通过）均可通过局域网访问。
+- 原伴唱切换、音量、暂停/拖动/继续、切歌、重唱、WebSocket 状态广播、容器重启后的队列/音量/原伴唱恢复（不自动播放）均验证通过；Windows 本机可经 `http://192.168.1.77:8080/` 访问。
+- 该主机的 AppArmor 默认配置阻止容器内 Node `spawn`（见常见问题），因此测试时：完整构建阶段（`npm ci`/`npm run build`）在 `--security-opt apparmor=unconfined` 的 Node 容器中执行，运行镜像按 Dockerfile 的运行阶段构建，compose 用 override 加了 `apparmor=unconfined` 启动；Dockerfile 本身已据此补上构建工具 `python3/make/g++` 与 `APT_MIRROR` 构建参数。
+
+以下仍需在你手头的设备上验收（开发机缺环境）：
+
+1. 在一台普通 Docker 主机（非上述 AppArmor 异常主机）上验证完整 `docker compose up -d --build` 一步构建、`/api/v1/health` 健康状态与数据卷持久化。
+2. 多架构镜像：如需分发，执行 `docker buildx build --platform linux/amd64,linux/arm64 -t maidong-ktv-web:latest .`，并验证 arm64 运行与性能（`docker stats` 观察点歌到出声的耗时与 CPU）。
+3. 浏览器实测（Windows Chrome/Edge、Android Chrome、iOS Safari）：点歌 → 播放 → 切原唱/伴唱（iOS 验证原生 HLS 重载回退）→ 暂停/继续/重唱/切歌/拖动/音量/全屏；`/` 与 `/remote` 双端同步；自动续歌。
 
 ## 许可与致谢
 
