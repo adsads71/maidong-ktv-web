@@ -123,6 +123,22 @@ Dockerfile / docker-compose.yml
 - **清晰度**：取址沿用上游参数（`resolution=720`，H.265 关闭）；实测源站对部分歌曲返回 480p，源站给什么清晰度就播什么。仅支持 H.264 视频 + 可转 AAC 的音频；遇到非 H.264 源会明确报错。
 - **网页端支持范围**：现代 Chrome/Edge/Firefox/Android 浏览器（hls.js）与 Safari（原生 HLS，含 iOS）。iOS 原生 HLS 不支持就地切轨时，前端会带着新音轨重载并恢复到当前播放位置。v1 不包含麦克风/评分/均衡器/公放随机/多房间/账号与公网部署。
 
+## 验证记录与交接验收
+
+开发机（Windows，Node 24，ffmpeg 9.0.1，无 Docker）已验证：
+
+- 后端 64 项 Vitest、前端 16 项 Vitest 全部通过；`npm run build` 前后端构建通过。
+- 真实 Muse 曲库同步：全新数据目录启动后约 1 分钟完成同步（`/api/v1/library/status` → `ready:true`）；真实中文歌名搜索、歌手搜索、热门分页可用。
+- 真实曲库点歌：`POST /api/v1/queue` 成功；当日该出口对歌源取址返回 `token-fail`（页面显示「无法取到歌曲地址」），房间正确进入 `error` 态并可重试/切歌。2026-12-22 开发机实测歌源可取址，并验证了 THUNDERCRYP3 解密与「H.264 + 双 MP2 → 双 AAC HLS」管线（加密合成 TS + 真实 ffmpeg 集成测试）。
+- 前端 `dist` 由服务端正常托管（`/`、`/remote`、静态资源均 200）。
+
+以下需要在你手头的设备上验收（开发机缺环境）：
+
+1. Docker：在 NAS/小主机（amd64 或 arm64）执行 `docker compose up -d --build`，确认 `/api/v1/health` 正常、首次曲库同步完成、浏览器可打开播放端与手机扫码点歌、重建容器后数据仍在。
+2. 多架构镜像：如需分发，执行 `docker buildx build --platform linux/amd64,linux/arm64 -t maidong-ktv-web:latest .`。
+3. 浏览器实测（Windows Chrome/Edge、Android Chrome、iOS Safari）：点歌 → 播放 → 切原唱/伴唱（iOS 验证原生 HLS 重载回退）→ 暂停/继续/重唱/切歌/拖动/音量/全屏；`/` 与 `/remote` 双端同步；自动续歌。前提是当时歌源取址可用。
+4. ARM 性能：在目标小主机/NAS 上播放一首歌，记录点歌到出声的耗时与 `docker stats` 的 CPU 占用。
+
 ## 许可与致谢
 
 - 上游框架与协议：原作者 **Maidong Developer Team（杨家三郎）**，原项目：[gitee.com/weishilong/maidong-ktv](https://gitee.com/weishilong/maidong-ktv)、[github.com/ktv668899/maidong-ktv](https://github.com/ktv668899/maidong-ktv)。本仓库保留上游完整协议（[LICENSE](./LICENSE)），衍生版本同样必须**免费、开源、禁止商用**，并保留原作者信息与本协议。

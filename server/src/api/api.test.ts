@@ -168,6 +168,23 @@ describe('REST API', () => {
     await app.close();
   });
 
+  it('returns SongJson-compatible search and hot results', async () => {
+    const lib = makeLibrary({ hot: vi.fn(async () => ({ songs: [songA] as any, hasMore: false })) });
+    const { app } = makeApp(lib);
+    const res = await app.inject({ method: 'GET', url: '/api/v1/songs?q=abc' });
+    expect(res.json().songs[0]).toMatchObject({
+      id: 'a',
+      favorite: false,
+      playCount: 0,
+      hasOriginal: false,
+      hasAccompany: false,
+      hasLyric: false,
+    });
+    const hot = await app.inject({ method: 'GET', url: '/api/v1/hot' });
+    expect(hot.json().songs[0]).toMatchObject({ id: 'a', favorite: false, hasOriginal: false });
+    await app.close();
+  });
+
   it('maps LIBRARY_NOT_READY errors to 503', async () => {
     const lib = makeLibrary({
       search: vi.fn(async () => {

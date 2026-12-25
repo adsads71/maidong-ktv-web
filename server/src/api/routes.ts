@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { ApiError } from '../errors.js';
 import type { LibraryService } from '../library/service.js';
 import type { Room } from '../room/room.js';
-import type { VocalMode } from '../types.js';
+import { toSongJson, type VocalMode } from '../types.js';
 
 export interface ApiRouteDeps {
   room: Room;
@@ -38,7 +38,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiRouteDeps): voi
     const pageSize = clamp(intParam(query.pageSize, 20), 1, 50);
     if (!q) return { ok: true, songs: [], page, pageSize, type, hasMore: false };
     const result = await deps.library.search({ q, type, page, pageSize });
-    return { ok: true, songs: result.songs, page, pageSize, type, hasMore: result.hasMore };
+    return { ok: true, songs: result.songs.map(toSongJson), page, pageSize, type, hasMore: result.hasMore };
   });
 
   app.get('/api/v1/hot', async (request) => {
@@ -48,7 +48,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiRouteDeps): voi
     const result = await deps.library.hot({ page, pageSize });
     return {
       ok: true,
-      songs: result.songs,
+      songs: result.songs.map(toSongJson),
       page,
       pageSize,
       hasPrevious: page > 1,
