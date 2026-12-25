@@ -230,3 +230,27 @@
   color: var(--muted);
   text-align: center;
 }
+
+.error-text {
+  color: #ffb3c1;
+  font-size: 13px;
+}
+
+.library-error-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 92, 122, 0.16);
+  border: 1px solid rgba(255, 92, 122, 0.45);
+  color: #ffd3db;
+  font-size: 12px;
+}
+
+.library-error-line button {
+  flex: none;
+  padding: 4px 12px;
+  font-size: 12px;
+}

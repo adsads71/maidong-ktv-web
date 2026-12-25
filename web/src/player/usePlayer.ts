@@ -8,6 +8,8 @@ export interface UsePlayerResult {
   videoRef: { current: HTMLVideoElement | null };
   playBlocked: boolean;
   unlock: () => void;
+  playbackError: string | null;
+  retry: () => void;
 }
 
 interface ActivePlayback {
@@ -16,11 +18,14 @@ interface ActivePlayback {
   hls: Hls | null;
   native: boolean;
   vocal: VocalMode;
+  recoveredMedia: boolean;
 }
 
 interface AudioTrackLike {
   name?: string;
 }
+
+const MAX_ENDED_RETRIES = 5;
 
 function readTracks(hls: Hls | null): AudioTrackLike[] {
   if (!hls || !Array.isArray(hls.audioTracks)) return [];
@@ -29,16 +34,19 @@ function readTracks(hls: Hls | null): AudioTrackLike[] {
 
 /**
  * Drives the single <video> element from the server-authoritative room state.
- * The <video> must always be mounted (the player keeps it in the DOM and hides the stage when idle).
+ * The <video> must stay mounted for the lifetime of the page (PlayerPage keeps it rendered and
+ * hides the stage when idle), otherwise the element listeners below would never be attached.
  */
 export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [playBlocked, setPlayBlocked] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const stateRef = useRef<RoomSnapshot | null>(state);
   stateRef.current = state;
   const activeRef = useRef<ActivePlayback | null>(null);
   const lastProgressAtRef = useRef(0);
   const lastSeekSeqRef = useRef<number | null>(null);
+  const endedTimersRef = useRef<Set<number>>(new Set());
 
   function stopPlayback(): void {
     const video = videoRef.current;
@@ -65,6 +73,28 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
       }
     }
     setPlayBlocked(false);
+    setPlaybackError(null);
+  }
+
+  function clearEndedTimers(): void {
+    for (const timer of endedTimersRef.current) window.clearTimeout(timer);
+    endedTimersRef.current.clear();
+  }
+
+  function sendEnded(epoch: number, attempt: number): void {
+    reportEnded(epoch).catch(() => {
+      if (attempt >= MAX_ENDED_RETRIES) return;
+      if (stateRef.current?.epoch !== epoch) return;
+      const timer = window.setTimeout(
+        () => {
+          endedTimersRef.current.delete(timer);
+          if (stateRef.current?.epoch !== epoch) return;
+          sendEnded(epoch, attempt + 1);
+        },
+        Math.min(5000, 300 * 2 ** attempt),
+      );
+      endedTimersRef.current.add(timer);
+    });
   }
 
   function tryPlay(video: HTMLVideoElement): void {
@@ -90,6 +120,7 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
       hls: null,
       native: false,
       vocal,
+      recoveredMedia: false,
     };
     activeRef.current = playback;
 
@@ -113,6 +144,7 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
       () => {
         if (activeRef.current !== playback) return;
         applyInitialPosition();
+        setPlaybackError(null);
         tryPlay(video);
       },
       { once: true },
@@ -132,13 +164,24 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
             /* ignore */
           }
         }
+        setPlaybackError(null);
         applyInitialPosition();
         tryPlay(video);
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          console.warn('[player] hls fatal error', data.type, data.details);
+        if (!data.fatal) return;
+        console.warn('[player] hls fatal error', data.type, data.details);
+        if (activeRef.current !== playback) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !playback.recoveredMedia) {
+          playback.recoveredMedia = true;
+          try {
+            hls.recoverMediaError();
+            return;
+          } catch {
+            /* fall through to the retry overlay */
+          }
         }
+        setPlaybackError('视频播放出错，请点击重试');
       });
       hls.loadSource(url);
       hls.attachMedia(video);
@@ -163,7 +206,7 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
     const onEnded = () => {
       const active = activeRef.current;
       if (!active) return;
-      void reportEnded(active.epoch).catch(() => {});
+      sendEnded(active.epoch, 0);
     };
     const onTimeUpdate = () => {
       const active = activeRef.current;
@@ -174,11 +217,17 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
       const duration = Number.isFinite(video.duration) ? video.duration : 0;
       void reportProgress(active.epoch, video.currentTime || 0, duration).catch(() => {});
     };
+    const onError = () => {
+      if (!activeRef.current) return;
+      setPlaybackError('视频播放出错，请点击重试');
+    };
     video.addEventListener('ended', onEnded);
     video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('error', onError);
     return () => {
       video.removeEventListener('ended', onEnded);
       video.removeEventListener('timeupdate', onTimeUpdate);
+      video.removeEventListener('error', onError);
     };
   }, []);
 
@@ -275,6 +324,7 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
   // Tear down on unmount.
   useEffect(
     () => () => {
+      clearEndedTimers();
       stopPlayback();
     },
     [],
@@ -285,9 +335,21 @@ export function usePlayer(state: RoomSnapshot | null): UsePlayerResult {
     if (!video) return;
     video
       .play()
-      .then(() => setPlayBlocked(false))
+      .then(() => {
+        setPlayBlocked(false);
+        setPlaybackError(null);
+      })
       .catch(() => {});
   }
 
-  return { videoRef, playBlocked, unlock };
+  function retry(): void {
+    const current = stateRef.current;
+    if (!current) return;
+    setPlaybackError(null);
+    if (current.phase === 'ready' && current.streamUrl) {
+      startPlayback(current);
+    }
+  }
+
+  return { videoRef, playBlocked, unlock, playbackError, retry };
 }

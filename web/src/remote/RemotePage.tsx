@@ -1,5 +1,5 @@
 import { useRef, useState } from 'preact/hooks';
-import { patchAudio, playerAction } from '../api';
+import { patchAudio, playerAction, triggerLibrarySync } from '../api';
 import { HotPanel } from '../components/HotPanel';
 import { QueuePanel } from '../components/QueuePanel';
 import { SearchPanel } from '../components/SearchPanel';
@@ -71,15 +71,43 @@ export function RemotePage() {
           <section class="remote-tab">
             {view === 'gate' && (
               <article class="glass-card gate-card">
-                <h2>曲库初始化中… {state.library.progress}%</h2>
-                <div class="progress-bar">
-                  <i style={{ width: `${Math.max(0, Math.min(100, state.library.progress))}%` }} />
-                </div>
+                <h2>
+                  {state.library.error ? '曲库初始化失败' : `曲库初始化中… ${state.library.progress}%`}
+                </h2>
+                {!state.library.error && (
+                  <div class="progress-bar">
+                    <i style={{ width: `${Math.max(0, Math.min(100, state.library.progress))}%` }} />
+                  </div>
+                )}
                 <p class="muted">{state.library.message || '首次启动需要下载曲库，请稍候…'}</p>
+                {state.library.error && (
+                  <>
+                    <p class="error-text">{state.library.error}</p>
+                    <button
+                      type="button"
+                      class="btn-primary"
+                      onClick={() => void run(() => triggerLibrarySync(), '已开始重新同步')}
+                    >
+                      重试
+                    </button>
+                  </>
+                )}
               </article>
             )}
             {view === 'updating' && (
               <div class="updating-line">正在更新曲库…{state.library.progress}%（可正常点歌）</div>
+            )}
+            {view !== 'gate' && state.library.error && (
+              <div class="library-error-line">
+                <span>曲库更新失败：{state.library.error}</span>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  onClick={() => void run(() => triggerLibrarySync(), '已开始重新同步')}
+                >
+                  重试
+                </button>
+              </div>
             )}
             <article class="glass-card now-card">
               <div class="eyebrow">

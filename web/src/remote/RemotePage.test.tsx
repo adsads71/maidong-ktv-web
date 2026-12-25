@@ -70,4 +70,25 @@ describe('RemotePage', () => {
     const html = renderToString(<RemotePage />);
     expect(html).toContain('连接中断，正在重新连接');
   });
+
+  it('shows library errors with a retry button in the gate and when an update fails on an existing library', () => {
+    roomStore.setState(
+      baseState({
+        library: { ready: false, syncing: false, progress: 30, message: '正在初始化曲库', error: '曲库同步失败或无可用文件' },
+      }),
+    );
+    roomStore.setConnected(true);
+    const gateHtml = renderToString(<RemotePage />);
+    expect(gateHtml).toContain('曲库同步失败或无可用文件');
+    expect(gateHtml).toContain('重试');
+
+    roomStore.setState(
+      baseState({
+        library: { ready: true, syncing: false, progress: 50, message: '正在初始化曲库', error: '曲库同步失败或无可用文件' },
+      }),
+    );
+    const readyHtml = renderToString(<RemotePage />);
+    expect(readyHtml).toContain('曲库更新失败');
+    expect(readyHtml).toContain('重试');
+  });
 });

@@ -15,7 +15,7 @@ type DrawerTab = 'search' | 'queue';
 
 export function PlayerPage() {
   const { state, connected }: RoomStoreState = useRoomStore(roomStore);
-  const { videoRef, playBlocked, unlock } = usePlayer(state);
+  const { videoRef, playBlocked, unlock, playbackError, retry } = usePlayer(state);
 
   const [toast, setToast] = useState('');
   const toastTimer = useRef<number | null>(null);
@@ -73,55 +73,17 @@ export function PlayerPage() {
   const remoteUrl = `${location.origin}/remote`;
   const localHost = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
 
-  if (!state) {
-    return (
-      <div class="player-page">
-        <div class="loading-screen">
-          <div class="spinner" />
-          <p>正在连接麦动 KTV…</p>
-        </div>
-      </div>
-    );
-  }
-
-  const view = libraryViewState(state.library);
-
-  if (view === 'gate') {
-    return (
-      <div class="player-page gate-screen">
-        <div class="brand">
-          <h1>
-            麦动 <em>KTV</em>
-          </h1>
-        </div>
-        <p class="gate-progress">正在初始化曲库 {state.library.progress}%</p>
-        <div class="progress-bar">
-          <i style={{ width: `${Math.max(0, Math.min(100, state.library.progress))}%` }} />
-        </div>
-        <p class="muted">{state.library.message || '首次启动需要下载曲库，请稍候…'}</p>
-        {state.library.error && (
-          <div class="gate-error">
-            <p>{state.library.error}</p>
-            <button
-              type="button"
-              class="btn-primary"
-              onClick={() => void run(() => triggerLibrarySync(), '已重新开始同步')}
-            >
-              重试
-            </button>
-          </div>
-        )}
-        {!connected && <div class="offline-banner">连接中断，正在重新连接…</div>}
-        {toast && <div id="toast" class="show">{toast}</div>}
-      </div>
-    );
-  }
-
-  const current = state.current;
-  const durationMax = Math.max(1, state.durationSec || 0);
-  const sliderValue = seekDraft ?? Math.min(state.positionSec || 0, durationMax);
-  const chromeVisible = controlsVisible || !playing || state.phase !== 'ready' || drawer !== null;
+  const view = state ? libraryViewState(state.library) : null;
+  const showLoading = !state;
+  const showGate = Boolean(state) && view === 'gate';
+  const showStage = Boolean(state) && !showGate && hasCurrent;
+  const showIdle = Boolean(state) && !showGate && !hasCurrent;
+  const current = state?.current ?? null;
+  const durationMax = Math.max(1, state?.durationSec || 0);
+  const sliderValue = seekDraft ?? Math.min(state?.positionSec || 0, durationMax);
+  const chromeVisible = controlsVisible || !playing || state?.phase !== 'ready' || drawer !== null;
   const isUpdating = view === 'updating';
+  const libraryError = state && !showGate ? state.library.error : null;
 
   async function toggleFullscreen(): Promise<void> {
     try {
@@ -132,20 +94,54 @@ export function PlayerPage() {
     }
   }
 
+  function syncLibrary(): void {
+    void run(async () => {
+      const result = await triggerLibrarySync();
+      showToast(result.started ? '已开始检查曲库更新' : '同步进行中');
+    });
+  }
+
   return (
     <div class="player-page" onPointerMove={hasCurrent ? wakeControls : undefined}>
       {!connected && <div class="offline-banner">连接中断，正在重新连接…</div>}
 
-      <div class={`stage${hasCurrent ? '' : ' hidden'}`}>
-        <video
-          ref={videoRef}
-          class="player-video"
-          playsInline
-          onClick={wakeControls}
-        />
+      {/* The <video> is always mounted (hidden until a song is ready) so usePlayer's
+          element listeners stay attached across loading/gate/idle/playing transitions. */}
+      <div class={`stage${showStage ? '' : ' hidden'}`}>
+        <video ref={videoRef} class="player-video" playsInline onClick={wakeControls} />
       </div>
 
-      {hasCurrent && current && (
+      {showLoading && (
+        <div class="loading-screen">
+          <div class="spinner" />
+          <p>正在连接麦动 KTV…</p>
+        </div>
+      )}
+
+      {showGate && state && (
+        <div class="gate-screen">
+          <div class="brand">
+            <h1>
+              麦动 <em>KTV</em>
+            </h1>
+          </div>
+          <p class="gate-progress">正在初始化曲库 {state.library.progress}%</p>
+          <div class="progress-bar">
+            <i style={{ width: `${Math.max(0, Math.min(100, state.library.progress))}%` }} />
+          </div>
+          <p class="muted">{state.library.message || '首次启动需要下载曲库，请稍候…'}</p>
+          {state.library.error && (
+            <div class="gate-error">
+              <p>{state.library.error}</p>
+              <button type="button" class="btn-primary" onClick={syncLibrary}>
+                重试
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {showStage && state && current && (
         <>
           <div class={`stage-top${chromeVisible ? ' visible' : ''}`}>
             <div class="now-meta">
@@ -196,7 +192,25 @@ export function PlayerPage() {
                 </div>
               </div>
             )}
-            {playBlocked && state.phase === 'ready' && (
+            {playbackError && state.phase === 'ready' && !playBlocked && (
+              <div class="stage-overlay error">
+                <h2>播放出错</h2>
+                <p>{playbackError}</p>
+                <div class="overlay-actions">
+                  <button type="button" class="btn-primary" onClick={retry}>
+                    重试
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost"
+                    onClick={() => void run(() => playerAction('next'))}
+                  >
+                    切歌
+                  </button>
+                </div>
+              </div>
+            )}
+            {playBlocked && state.phase === 'ready' && !playbackError && (
               <div class="stage-overlay unlock">
                 <button type="button" class="btn-primary btn-large" onClick={unlock}>
                   点击开始播放
@@ -315,7 +329,7 @@ export function PlayerPage() {
         </>
       )}
 
-      {!hasCurrent && (
+      {showIdle && state && (
         <div class="idle-page">
           <header class="idle-header">
             <div class="brand">
@@ -326,12 +340,7 @@ export function PlayerPage() {
             </div>
             <div class="header-actions">
               {isUpdating && <span class="updating-chip">正在更新曲库…{state.library.progress}%</span>}
-              <button
-                type="button"
-                class="btn-ghost"
-                disabled={state.library.syncing}
-                onClick={() => void run(() => triggerLibrarySync().then(() => undefined), '已开始检查曲库更新')}
-              >
+              <button type="button" class="btn-ghost" disabled={state.library.syncing} onClick={syncLibrary}>
                 更新曲库
               </button>
             </div>
@@ -360,7 +369,16 @@ export function PlayerPage() {
         </div>
       )}
 
-      {drawer && (
+      {libraryError && state && (
+        <div class="library-error-banner">
+          <span>曲库更新失败：{libraryError}</span>
+          <button type="button" onClick={syncLibrary}>
+            重试
+          </button>
+        </div>
+      )}
+
+      {drawer && state && !showLoading && !showGate && (
         <div class="drawer-backdrop" onClick={() => setDrawer(null)}>
           <aside class="player-drawer" onClick={(event) => event.stopPropagation()}>
             <div class="drawer-head">

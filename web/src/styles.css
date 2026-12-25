@@ -378,6 +378,29 @@ p {
   font-size: 13px;
 }
 
+.library-error-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(255, 92, 122, 0.92);
+  font-size: 13px;
+}
+
+.library-error-banner button {
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 12px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+}
+
 .loading-screen {
   min-height: 100vh;
   display: flex;
