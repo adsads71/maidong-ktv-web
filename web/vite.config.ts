@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [preact()],
   build: {
     outDir: 'dist',
+    chunkSizeWarningLimit: 800,
   },
   server: {
     proxy: {
