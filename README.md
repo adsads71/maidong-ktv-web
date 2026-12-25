@@ -127,7 +127,8 @@ Dockerfile / docker-compose.yml
 
 开发机（Windows，Node 24，ffmpeg 9.0.1，无 Docker）已验证：
 
-- 后端 64 项 Vitest、前端 16 项 Vitest 全部通过；`npm run build` 前后端构建通过。
+- 后端 71 项 Vitest、前端 21 项 Vitest 全部通过；`npm run build` 前后端构建通过。
+- 最终整分支复核发现的 3 个关键问题（播放端事件监听在真实首屏加载时未挂载、非 200/截断的歌曲流会被缓存为完成、切歌到已缓存歌曲或清空队列时未取消在途任务）已修复，并补充了 happy-dom 组件测试与真实 ffmpeg 管线回归测试。
 - 真实 Muse 曲库同步：全新数据目录启动后约 1 分钟完成同步（`/api/v1/library/status` → `ready:true`）；真实中文歌名搜索、歌手搜索、热门分页可用。
 - 真实曲库点歌：`POST /api/v1/queue` 成功；当日该出口对歌源取址返回 `token-fail`（页面显示「无法取到歌曲地址」），房间正确进入 `error` 态并可重试/切歌。2026-12-22 开发机实测歌源可取址，并验证了 THUNDERCRYP3 解密与「H.264 + 双 MP2 → 双 AAC HLS」管线（加密合成 TS + 真实 ffmpeg 集成测试）。
 - 前端 `dist` 由服务端正常托管（`/`、`/remote`、静态资源均 200）。
