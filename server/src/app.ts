@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { ApiError } from './errors.js';
+import { registerHlsRoutes } from './api/hls.js';
 import { registerApiRoutes } from './api/routes.js';
+import { ApiError } from './errors.js';
+import { registerRealtime } from './ws.js';
 import type { Config } from './config.js';
 import type { LibraryService } from './library/service.js';
 import type { Room } from './room/room.js';
@@ -39,9 +41,10 @@ export function buildApp(deps: AppDeps): FastifyInstance {
       void reply.code(error.status).send({ ok: false, code: error.code, error: error.message });
       return;
     }
-    const statusCode = typeof (error as { statusCode?: unknown }).statusCode === 'number'
-      ? (error as { statusCode: number }).statusCode
-      : 500;
+    const statusCode =
+      typeof (error as { statusCode?: unknown }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 500;
     if (statusCode >= 400 && statusCode < 500) {
       void reply.code(400).send({ ok: false, code: 'BAD_REQUEST', error: '请求参数错误' });
       return;
@@ -51,6 +54,12 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   });
 
   registerApiRoutes(app, { room: deps.room, library: deps.library });
+  registerHlsRoutes(app, { room: deps.room, pipeline: deps.pipeline });
+
+  const realtime = registerRealtime(app, { room: deps.room, library: deps.library });
+  app.addHook('onClose', async () => {
+    await realtime.close();
+  });
 
   if (fs.existsSync(deps.config.staticDir)) {
     app.register(fastifyStatic, { root: deps.config.staticDir, prefix: '/' });
