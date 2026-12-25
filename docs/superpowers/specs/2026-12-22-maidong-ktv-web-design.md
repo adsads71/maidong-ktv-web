@@ -148,7 +148,7 @@
 
 ```jsonc
 {
-  "ok": true, "stateVersion": 12, "epoch": 3,
+  "ok": true, "stateVersion": 12, "epoch": 3, "seekSeq": 0,
   "current": { /* SongJson */ } | null,
   "next": { /* SongJson */ } | null,
   "queue": [ /* SongJson[]，queue[0] 为当前 */ ],
@@ -176,7 +176,7 @@
   - **自然播完**（播放端上报 `ended`）：同切歌；队列空 → `idle`。
   - **重唱** `replay`：同曲 `epoch+1`、位置归 0，播放端从 0 重播（复用缓存流）。
   - **暂停/继续** `pause` / `resume`：更新 `playing` 意图（无 current → 400）。
-  - **seek**：`POST /api/v1/player/actions {action:'seek', position}` → 更新 `positionSec` 并广播；播放端执行 seek。
+  - **seek**：`POST /api/v1/player/actions {action:'seek', position}` → 更新 `positionSec` 并广播；播放端执行 seek。`seekSeq` 仅在 seek 动作时 +1（播放端据此区分远端 seek 与自身 progress 上报，不把 progress 回写播放器）。
   - **音频** `PATCH /api/v1/player/audio {vocalMode?, musicVolume?}`（0..100）；没有麦克风字段。
   - 所有变更持久化（防抖写 `state.db`）并 `stateVersion++`，WS 广播完整 state。
 - 与播放端的契约：
