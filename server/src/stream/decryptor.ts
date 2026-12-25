@@ -65,7 +65,7 @@ function shouldDecrypt(segmentIndex: number, firstEncryptedSegment: number, inte
  */
 export class TsStreamDecryptor {
   readonly info: EncryptionInfo;
-  private readonly decipher: crypto.Decipher | null;
+  private readonly decipher: ReturnType<typeof crypto.createDecipheriv> | null;
   private readonly segmentSize: number;
   private readonly interval: number;
   private readonly firstEncryptedSegment: number;
