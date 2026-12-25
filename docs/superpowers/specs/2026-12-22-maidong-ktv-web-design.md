@@ -64,6 +64,7 @@
 - 结论：**浏览器无法直接播**（加密容器 + MP2 音频 + 裸 TS），必须服务端解密 + 转封装 + 音频转 AAC + 拆两条音频轨；视频可 `-c:v copy`。
 - 环境：本机有 Node v24.14.0、ffmpeg/ffprobe 9.0.1；**本机未安装 Docker**（容器构建验证待有 Docker 的机器/CI）。
 - 待验证：请求 `resolution=720` 返回路径为 `480p`，清晰度是否可提升未验证（不阻塞 v1）。
+- 用户确认（2026-12-25）：Docker 部署目标为 NAS 或小主机（x86 与 ARM 都可能在用 → 镜像按 amd64/arm64 双架构提供并在两种目标上验收）；用户「开工」批准本设计。iOS Safari 真机验收未确认有设备，按手工交接步骤处理。
 
 ## 6. 总体架构
 
@@ -157,13 +158,15 @@
   "error": null,
   "positionSec": 0, "durationSec": 0,
   "streamUrl": "/hls/7303235/master.m3u8" | null,
+  "hasAccompany": true,            // 当前流是否提供两条音轨（决定前端是否显示原唱/伴唱切换）
   "vocalMode": "original" | "accompany",
   "musicVolume": 85,
   "library": { "ready": true, "syncing": false, "progress": 100, "message": "" }
 }
 ```
 
-- `SongJson` 对齐上游 `songJson()`：`id/title/singer/category/language/favorite/playCount/hasOriginal/hasAccompany/hasLyric`，另带 `musicno`、`accomp`。
+- `SongJson` 对齐上游 `songJson()`：`id/title/singer/category/language/favorite/playCount/hasOriginal/hasAccompany/hasLyric`，另带 `musicno`、`accomp`（`favorite/playCount/hasOriginal/hasAccompany/hasLyric` 为兼容字段，v1 分别固定为 `false/0/false/false/false`；前端原伴唱切换看 `state.hasAccompany`，它来自流探测结果，在 `phase=ready` 时确定）。
+- 取址桥实现细节（计划阶段定）：`ktv_api.js` 拷贝后做最小补丁，使 `android.httpGet/httpPost` 可以返回 Promise（Node 端用异步 `http/https` 实现，请求头与上游一致），其余逻辑（签名、多源、换设备重试）不动。
 - 队列语义（对齐上游 `MainActivity.advancePlayback` 的四条出口，但 v1 去掉公放随机）：
   - `queue[0]` 是当前歌曲，保留在队列里；`next = queue[1]`。
   - **点歌** `POST /api/v1/queue {songId}`：已在队列 → 409 `ALREADY_QUEUED`；队列为空（空闲）→ 新歌成为 current 并开始准备/播放（`phase=preparing`）；否则追加队尾。
