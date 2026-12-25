@@ -1,0 +1,15 @@
+services:
+  maidong-ktv:
+    build: .
+    image: maidong-ktv-web:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ktv-data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - KTV_CACHE_MAX_GB=5
+    restart: unless-stopped
+
+volumes:
+  ktv-data:
